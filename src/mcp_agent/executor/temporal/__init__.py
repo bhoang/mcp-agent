@@ -25,6 +25,7 @@ from mcp_agent.human_input.types import HumanInputRequest
 from pydantic import ConfigDict
 from temporalio import activity, workflow, exceptions
 from temporalio.client import Client as TemporalClient, WorkflowHandle
+from temporalio.contrib.opentelemetry import TracingInterceptor
 from temporalio.contrib.pydantic import pydantic_data_converter
 from temporalio.common import WorkflowIDReusePolicy
 from temporalio.worker import Worker
@@ -159,8 +160,8 @@ class TemporalExecutor(Executor):
         activity_registry = self.context.task_registry
         activity_task = activity_registry.get_activity(activity_name)
 
-        schedule_to_close = execution_metadata.get(
-            "schedule_to_close_timeout", self.config.timeout_seconds
+        schedule_to_close = self.config.timeout_seconds or execution_metadata.get(
+            "schedule_to_close_timeout"
         )
 
         if schedule_to_close is not None and not isinstance(
@@ -174,7 +175,7 @@ class TemporalExecutor(Executor):
         try:
             result = await workflow.execute_activity(
                 activity_task,
-                args=args,
+                *args,
                 task_queue=self.config.task_queue,
                 schedule_to_close_timeout=schedule_to_close,
                 retry_policy=retry_policy,
@@ -262,6 +263,10 @@ class TemporalExecutor(Executor):
                 api_key=self.config.api_key,
                 tls=self.config.tls,
                 data_converter=pydantic_data_converter,
+                interceptors=[TracingInterceptor()]
+                if self.context.tracing_enabled
+                else [],
+                rpc_metadata=self.config.rpc_metadata or {},
             )
 
         return self.client
@@ -271,6 +276,8 @@ class TemporalExecutor(Executor):
         workflow_type: str,
         *args: Any,
         wait_for_result: bool = False,
+        workflow_id: str | None = None,
+        task_queue: str | None = None,
         **kwargs: Any,
     ) -> WorkflowHandle:
         """
@@ -280,6 +287,8 @@ class TemporalExecutor(Executor):
             workflow_type (str): Type (class name) of the Workflow to be started.
             *workflow_args: Positional arguments to pass to the workflow.
             wait_for_result: Whether to wait for the workflow to complete and return the result.
+            workflow_id: Optional workflow ID to use (instead of auto-generating).
+            task_queue: Optional task queue to use (instead of default from config).
             **workflow_kwargs: Keyword arguments to pass to the workflow.
 
         Returns:
@@ -295,41 +304,61 @@ class TemporalExecutor(Executor):
 
         # Inspect the `run(self, …)` signature
         sig = inspect.signature(wf.run)
+        # Work with a signature that excludes any leading 'self' for binding/validation
         params = [p for p in sig.parameters.values() if p.name != "self"]
-
-        # Bind args in declaration order
-        bound_args = []
-        for idx, param in enumerate(params):
-            if idx < len(args):
-                bound_args.append(args[idx])
-            elif param.name in kwargs:
-                bound_args.append(kwargs[param.name])
-            elif param.default is not inspect.Parameter.empty:
-                # optional param, skip if not provided
-                continue
-            else:
-                raise ValueError(f"Missing required workflow argument '{param.name}'")
-
-        # Too many positionals?
-        if len(args) > len(params):
-            raise ValueError(
-                f"Got {len(args)} positional args but run() only takes {len(params)}"
-            )
+        has_var_positional = any(
+            p.kind == inspect.Parameter.VAR_POSITIONAL for p in params
+        )
+        has_var_keyword = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+        sig_no_self = inspect.Signature(parameters=params)
 
         # Determine what to pass to the start_workflow function
-        input_arg = None
-        if not bound_args:
-            # zero-arg workflow
-            pass
-        elif len(bound_args) == 1:
-            # single-arg workflow
-            input_arg = bound_args[0]
+        # If the workflow run is varargs/kwargs (AutoWorkflow), pass kwargs as a single payload
+        if has_var_keyword or has_var_positional:
+            input_arg = kwargs if kwargs else (args[0] if args else None)
         else:
-            # multi-arg workflow - pack into a sequence
-            input_arg = bound_args
+            # Bind provided args/kwargs to validate and order them against signature without 'self'
+            try:
+                bound = sig_no_self.bind_partial(*args, **kwargs)
+            except TypeError as e:
+                raise ValueError(str(e))
 
-        # Generate a unique execution ID for this workflow instance
-        workflow_id = f"{workflow_type}-{self.uuid()}"
+            # Check for missing required (non-default) parameters
+            for p in params:
+                if p.default is inspect._empty and p.name not in bound.arguments:
+                    raise ValueError(f"Missing required workflow argument '{p.name}'")
+
+            bound_vals = [
+                bound.arguments.get(p.name) for p in params if p.name in bound.arguments
+            ]
+            if len(bound_vals) == 0:
+                input_arg = None
+            elif len(bound_vals) == 1:
+                input_arg = bound_vals[0]
+            else:
+                input_arg = bound_vals
+        # Too many positionals for strict (non-varargs) run signatures?
+        if not (has_var_positional or has_var_keyword):
+            if len(args) > len(params):
+                raise ValueError(
+                    f"Got {len(args)} positional args but run() only takes {len(params)}"
+                )
+
+        # Use provided workflow_id or generate a unique one
+        if workflow_id is None:
+            workflow_id = f"{workflow_type}-{self.uuid()}"
+
+        # Use provided task_queue or use the one from config
+        if task_queue is None:
+            task_queue = self.config.task_queue
+
+        # Get the id reuse policy from the config, mapped to temporal enum
+        id_reuse_policy = {
+            "allow_duplicate": WorkflowIDReusePolicy.ALLOW_DUPLICATE,
+            "allow_duplicate_failed_only": WorkflowIDReusePolicy.ALLOW_DUPLICATE_FAILED_ONLY,
+            "reject_duplicate": WorkflowIDReusePolicy.REJECT_DUPLICATE,
+            "terminate_if_running": WorkflowIDReusePolicy.TERMINATE_IF_RUNNING,
+        }.get(self.config.id_reuse_policy, WorkflowIDReusePolicy.ALLOW_DUPLICATE)
 
         # Start the workflow
         if input_arg is not None:
@@ -337,15 +366,17 @@ class TemporalExecutor(Executor):
                 wf,
                 input_arg,
                 id=workflow_id,
-                task_queue=self.config.task_queue,
-                id_reuse_policy=WorkflowIDReusePolicy.ALLOW_DUPLICATE,
+                task_queue=task_queue,
+                id_reuse_policy=id_reuse_policy,
+                rpc_metadata=self.config.rpc_metadata or {},
             )
         else:
             handle: WorkflowHandle = await self.client.start_workflow(
                 wf,
                 id=workflow_id,
-                task_queue=self.config.task_queue,
-                id_reuse_policy=WorkflowIDReusePolicy.ALLOW_DUPLICATE,
+                task_queue=task_queue,
+                id_reuse_policy=id_reuse_policy,
+                rpc_metadata=self.config.rpc_metadata or {},
             )
 
         # Wait for the result if requested
@@ -358,6 +389,8 @@ class TemporalExecutor(Executor):
         self,
         workflow_type: str,
         *workflow_args: Any,
+        workflow_id: str | None = None,
+        task_queue: str | None = None,
         **workflow_kwargs: Any,
     ) -> Any:
         """
@@ -366,7 +399,12 @@ class TemporalExecutor(Executor):
         This is a convenience wrapper around start_workflow with wait_for_result=True.
         """
         return await self.start_workflow(
-            workflow_type, *workflow_args, wait_for_result=True, **workflow_kwargs
+            workflow_type,
+            *workflow_args,
+            wait_for_result=True,
+            workflow_id=workflow_id,
+            task_queue=task_queue,
+            **workflow_kwargs,
         )
 
     def create_human_input_request(self, request: dict) -> HumanInputRequest:
